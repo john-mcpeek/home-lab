@@ -166,9 +166,8 @@ Re-running `./init-proxmox.sh` is safe for host setup and **skips recreating bas
 ├── init-proxmox.sh                  # Main entry point — runs all init-*.sh scripts
 ├── root-password                    # Proxmox root password (gitignored)
 ├── postgres-password                # PostgreSQL password (gitignored)
-├── Set-LabDNS.ps1                   # Windows: point DNS at lab (keep DHCP for IP) — preferred
-├── Set-StaticIPandDNS.ps1           # Windows: static IP + lab DNS (optional)
-├── Reset-DNS.ps1                    # Windows: reset DNS/suffix back to DHCP
+├── Set-LabDNS.ps1                   # Windows: send only *.lab lookups to lab BIND (NRPT rules; adapters untouched)
+├── Reset-DNS.ps1                    # Windows: remove lab rules + undo anything the old scripts changed
 ├── proxmox/
 │   ├── proxmox-setup.sh             # Runs on Proxmox: repos, packages, BIND9, pools, users
 │   ├── auto-install/
@@ -248,28 +247,45 @@ VM IDs match the last octet of their static IP for easy identification.
 
 ## Windows Host Setup
 
-PowerShell scripts (run elevated) configure the Windows host to use lab BIND9 at `10.0.0.10`.
-
-**Preferred:** DNS only — keep DHCP for your IP. Do **not** add `8.8.8.8` as a second Windows
-nameserver; Windows can race public resolvers and cache NXDOMAIN for `*.lab`. Lab BIND already
-forwards non-lab queries via its forwarders.
+One elevated PowerShell script makes `*.lab` names (and reverse lookups for `10.0.0.x`) resolve
+through the lab BIND9 server at `10.0.0.10`. It uses a Windows **NRPT** (Name Resolution Policy
+Table) rule, so **only** `.lab` queries go to the lab server. Your network adapters, DHCP, IP
+address, normal DNS servers and DNS-over-HTTPS settings are **not changed**.
 
 ```powershell
-# Point active NIC(s) at lab DNS (default 10.0.0.10), set suffix "lab", disable auto-DoH
+# Run once, in an elevated PowerShell (persists across reboots)
 .\Set-LabDNS.ps1
 
-# Or a single adapter
-.\Set-LabDNS.ps1 -AdapterName "Ethernet"
+# Preview only
+.\Set-LabDNS.ps1 -WhatIf
 
-# Optional: full static IP + lab DNS (defaults DNS to 10.0.0.10 only)
-.\Set-StaticIPandDNS.ps1 -AdapterName "Ethernet" -IPAddress "10.0.0.50" -Gateway "10.0.0.1"
+# Optional: also let short names work ("pve" -> pve.lab) by adding "lab" to the global suffix search list
+.\Set-LabDNS.ps1 -AddSearchSuffix
 
-# Revert — DNS/suffix back to DHCP
+# Remove everything (and undo anything the older versions of these scripts changed)
 .\Reset-DNS.ps1
 ```
 
-**Windows 11 DNS-over-HTTPS:** `Set-LabDNS.ps1` turns off automatic DoH. If name resolution still
-bypasses the lab, check Settings → Network & internet → [adapter] → DNS → **DNS over HTTPS: Off**.
+**Laptop behaviour:** at home, `pve.lab` etc. resolve via BIND. On any other network (coffee shop,
+VPN, hotspot) nothing needs resetting: all non-lab names use that network's DHCP-provided DNS as
+normal, and `*.lab` simply fails to resolve. Because the rule is name-based, it does not matter which
+adapter (Wi-Fi, Ethernet, dock) you are on.
+
+Notes:
+
+- Test with `Resolve-DnsName` or `ping`. `nslookup` **bypasses NRPT** by design, so it will not show
+  the rule working; use `nslookup pve.lab 10.0.0.10` to query BIND directly.
+- `Set-LabDNS.ps1` never adds public resolvers or changes the NIC's DNS list. (The older approach of
+  pinning the NIC to `10.0.0.10` as its only DNS server broke all name resolution away from home.)
+- `-AddSearchSuffix` trade-off: off-network, a mistyped single-word name is also tried as
+  `<name>.lab` (fails harmlessly, may add a short delay). `Reset-DNS.ps1` removes only the `lab` entry.
+- Many home/guest networks also use `10.0.0.0/24`. On such a network `.lab` queries would be sent to
+  whatever device has `10.0.0.10` there (only `.lab` names are affected). Run `Reset-DNS.ps1` if that matters.
+- `Set-StaticIPandDNS.ps1` was removed: a static IP only works on one network and was the main cause
+  of "no network away from home". For a stable address, make a DHCP reservation on the router.
+- Windows 11 DNS-over-HTTPS: NRPT rules take precedence over DoH and adapter DNS, and Windows only
+  upgrades to DoH for resolvers in its DoH server list (Cloudflare/Google/Quad9), not `10.0.0.10`,
+  so no DoH changes are needed.
 
 ## DNS Testing
 
@@ -307,11 +323,27 @@ ssh -i ~/.ssh/ansible ansible@<VM_IP>
 ### Windows can reach 10.0.0.10 but `ping pve.lab` fails
 
 1. Confirm BIND answers: `Resolve-DnsName pve.lab -Server 10.0.0.10` (or `dig @10.0.0.10 pve.lab` from WSL/Proxmox).
-2. Confirm Windows is using only lab DNS: `Get-DnsClientServerAddress -AddressFamily IPv4`.
-3. Avoid public secondaries on the NIC (`8.8.8.8` / `1.1.1.1`) — they race lab DNS on Windows.
-4. Disable DNS-over-HTTPS if still stuck (see Windows Host Setup).
-5. Flush cache: `Clear-DnsClientCache`.
-6. On Proxmox: `systemctl status named`; open UDP/TCP 53 if host firewall is enabled.
+2. Confirm the rules exist: `Get-DnsClientNrptRule | Where-Object Comment -eq 'home-lab'` (re-run `.\Set-LabDNS.ps1` if not).
+   Show the effective policy: `Get-DnsClientNrptPolicy -Effective`.
+3. Test with `Resolve-DnsName pve.lab` / `ping pve.lab`, **not** `nslookup` (nslookup ignores NRPT).
+4. Flush cache: `Clear-DnsClientCache`.
+5. A third-party VPN or security client may install its own NRPT/DNS policy; check
+   `Get-DnsClientNrptPolicy -Effective`. A domain Group Policy NRPT overrides local rules.
+6. On Proxmox: `systemctl status named`; open UDP/TCP 53 if the host firewall is enabled.
+
+### Internet DNS broken / no name resolution after running the old lab scripts
+
+The old `Set-LabDNS.ps1` / `Set-StaticIPandDNS.ps1` pinned the adapter(s) to `10.0.0.10` as the only DNS
+server (and could set a static IP, disable IPv6 and turn off auto-DoH), which only works at home. Fix:
+
+```powershell
+.\Reset-DNS.ps1            # elevated; restores automatic DNS/IP, DoH defaults, removes lab rules
+.\Reset-DNS.ps1 -AllAdapters -RenewDhcp   # if an adapter is still without DNS
+ipconfig /all               # verify DNS Servers are provided by DHCP
+```
+
+Then run the new `.\Set-LabDNS.ps1` if you still want `.lab` names. A reboot may be needed for the
+DoH registry restore to take effect.
 
 ### BIND9 Not Starting
 
